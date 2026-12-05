@@ -190,6 +190,9 @@ class DriveTests(Sandbox):
         sysdirs = {scan.nc(os.path.join(outer, "mnt"))}
         self.assertEqual(sorted(scan.pick_roots([outer, hidden], False, False, [], outer, sysdirs)),
                          [outer, hidden])
+        # both roots inside a system folder (a temp dir under /tmp): still merged
+        inner = os.path.join(hidden, "sub")
+        self.assertEqual(scan.pick_roots([hidden, inner], False, False, [], outer, sysdirs), [hidden])
 
     def test_drive_of_uses_the_longest_mount(self):
         scan = load("scan")

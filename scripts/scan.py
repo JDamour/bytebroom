@@ -554,8 +554,10 @@ def pick_roots(explicit, all_drives, include_removable, drives, home, sysdirs):
         roots = [home]
     kept = []
     for r in sorted(set(os.path.normpath(r) for r in roots), key=len):
-        reachable = not any(_inside(r, s) for s in sysdirs)
-        if reachable and any(_inside(r, k) for k in kept):
+        def reached_from(k):
+            # the walker starting at k skips system folders below k
+            return _inside(r, k) and not any(nc(s) != nc(k) and _inside(s, k) and _inside(r, s) for s in sysdirs)
+        if any(reached_from(k) for k in kept):
             continue
         kept.append(r)
     return kept
