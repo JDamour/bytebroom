@@ -12,11 +12,20 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import importlib.util
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "scripts"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location("bytebroom_" + name, str(SCRIPTS / (name + ".py")))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def write(path, size=10):
@@ -128,6 +137,88 @@ class ScanTests(Sandbox):
         r = self.run_script("scan.py", "--roots", self.work / "nope", "--no-globals", "--out", self.report)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(self.report.exists())
+
+
+class DriveTests(Sandbox):
+    def test_list_drives_scans_nothing(self):
+        r = self.run_script("scan.py", "--list-drives", "--out", self.report)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Disk ", r.stdout)
+        self.assertNotIn("REPORT:", r.stdout)
+        self.assertFalse(self.report.exists())
+        self.assertFalse((self.home / ".bytebroom").exists())
+
+    def test_report_describes_every_drive(self):
+        write(self.work / "app" / "package.json")
+        write(self.work / "app" / "node_modules" / "x", 4096)
+        report = self.scan()
+        self.assertTrue(report["disks"])
+        for d in report["disks"]:
+            for key in ("drive", "kind", "free_bytes", "total_bytes", "used_pct", "scanned"):
+                self.assertIn(key, d)
+        scanned = [d["drive"] for d in report["disks"] if d["scanned"]]
+        self.assertEqual(len(scanned), 1)
+        f = report["findings"][0]
+        self.assertEqual(f["drive"], scanned[0])
+        self.assertEqual(report["by_drive"][f["drive"]]["safe"], report["totals"]["safe"])
+
+    def test_overlapping_roots_report_once(self):
+        write(self.work / "sub" / "video.mkv", 4096)
+        r = self.run_script("scan.py", "--roots", self.work, self.work / "sub", self.work, "--no-globals",
+                            "--min-mb", "0", "--large-file-mb", "0.002", "--out", self.report)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(len(report["roots"]), 1)
+
+    def test_all_drives_picks_fixed_drives_only(self):
+        scan = load("scan")
+        a, b, c, n = (str(self.tmp / x) for x in ("a", "b", "c", "n"))
+        home = os.path.join(a, "home", "me")
+        drives = [{"drive": a, "kind": "fixed"}, {"drive": b, "kind": "fixed"},
+                  {"drive": c, "kind": "removable"}, {"drive": n, "kind": "network"}]
+        self.assertEqual(scan.pick_roots(None, False, False, drives, home, set()), [home])
+        self.assertEqual(sorted(scan.pick_roots(None, True, False, drives, home, set())), [a, b])
+        self.assertEqual(sorted(scan.pick_roots(None, True, True, drives, home, set())), [a, b, c])
+        self.assertEqual(sorted(scan.pick_roots([n], True, False, drives, home, set())), [a, b, n])
+
+    def test_roots_under_skipped_system_folders_are_kept(self):
+        scan = load("scan")
+        outer = str(self.tmp / "disk")
+        hidden = os.path.join(outer, "mnt", "data")
+        sysdirs = {scan.nc(os.path.join(outer, "mnt"))}
+        self.assertEqual(sorted(scan.pick_roots([outer, hidden], False, False, [], outer, sysdirs)),
+                         [outer, hidden])
+
+    def test_drive_of_uses_the_longest_mount(self):
+        scan = load("scan")
+        outer, inner = str(self.tmp / "m"), str(self.tmp / "m" / "vol")
+        drives = [{"drive": outer}, {"drive": inner}]
+        self.assertEqual(scan.drive_of(os.path.join(inner, "x", "y"), drives), inner)
+        self.assertEqual(scan.drive_of(os.path.join(outer, "volume2", "y"), drives), outer)
+
+    @unittest.skipUnless(os.name == "nt", "drive letters are Windows only")
+    def test_top_level_file_on_a_data_drive_is_allowed(self):
+        clean = load("clean")
+        with mock.patch.dict(os.environ, {"SystemDrive": "C:"}), \
+                mock.patch.object(clean.os.path, "isfile", return_value=True), \
+                mock.patch.object(clean.os.path, "islink", return_value=False):
+            self.assertIsNone(clean.protected_reason("Q:\\old.iso"))
+            self.assertIn("drive root", clean.protected_reason("C:\\old.iso"))
+            self.assertIn("drive root", clean.protected_reason("Q:\\"))
+        with mock.patch.dict(os.environ, {"SystemDrive": "C:"}), \
+                mock.patch.object(clean.os.path, "isfile", return_value=False), \
+                mock.patch.object(clean.os.path, "islink", return_value=False):
+            self.assertIn("drive root", clean.protected_reason("Q:\\folder"))
+
+    def test_volume_of_finds_the_mount(self):
+        clean = load("clean")
+        target = self.work / "deep" / "file.bin"
+        write(target)
+        vol = clean.volume_of(str(target))
+        self.assertTrue(os.path.isdir(vol))
+        self.assertTrue(os.path.normcase(str(target)).startswith(os.path.normcase(vol)))
+        self.assertEqual(os.stat(vol).st_dev, os.stat(str(target)).st_dev)
 
 
 class CleanTests(Sandbox):
