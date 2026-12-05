@@ -8,15 +8,25 @@ quarantined or deleted.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import importlib.util
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / "scripts"
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location("bytebroom_" + name, str(SCRIPTS / (name + ".py")))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def write(path, size=10):
@@ -128,6 +138,202 @@ class ScanTests(Sandbox):
         r = self.run_script("scan.py", "--roots", self.work / "nope", "--no-globals", "--out", self.report)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(self.report.exists())
+
+
+class DriveTests(Sandbox):
+    def test_list_drives_scans_nothing(self):
+        r = self.run_script("scan.py", "--list-drives", "--out", self.report)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Disk ", r.stdout)
+        self.assertNotIn("REPORT:", r.stdout)
+        self.assertFalse(self.report.exists())
+        self.assertFalse((self.home / ".bytebroom").exists())
+
+    def test_report_describes_every_drive(self):
+        write(self.work / "app" / "package.json")
+        write(self.work / "app" / "node_modules" / "x", 4096)
+        report = self.scan()
+        self.assertTrue(report["disks"])
+        for d in report["disks"]:
+            for key in ("drive", "kind", "free_bytes", "total_bytes", "used_pct", "scanned"):
+                self.assertIn(key, d)
+        scanned = [d["drive"] for d in report["disks"] if d["scanned"]]
+        self.assertEqual(len(scanned), 1)
+        f = report["findings"][0]
+        self.assertEqual(f["drive"], scanned[0])
+        self.assertEqual(report["by_drive"][f["drive"]]["safe"], report["totals"]["safe"])
+
+    def test_overlapping_roots_report_once(self):
+        write(self.work / "sub" / "video.mkv", 4096)
+        r = self.run_script("scan.py", "--roots", self.work, self.work / "sub", self.work, "--no-globals",
+                            "--min-mb", "0", "--large-file-mb", "0.002", "--out", self.report)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads(self.report.read_text(encoding="utf-8"))
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(len(report["roots"]), 1)
+
+    def test_all_drives_picks_fixed_drives_only(self):
+        scan = load("scan")
+        a, b, c, n = (str(self.tmp / x) for x in ("a", "b", "c", "n"))
+        home = os.path.join(a, "home", "me")
+        drives = [{"drive": a, "kind": "fixed"}, {"drive": b, "kind": "fixed"},
+                  {"drive": c, "kind": "removable"}, {"drive": n, "kind": "network"}]
+        self.assertEqual(scan.pick_roots(None, False, False, drives, home, set()), [home])
+        self.assertEqual(sorted(scan.pick_roots(None, True, False, drives, home, set())), [a, b])
+        self.assertEqual(sorted(scan.pick_roots(None, True, True, drives, home, set())), [a, b, c])
+        self.assertEqual(sorted(scan.pick_roots([n], True, False, drives, home, set())), [a, b, n])
+
+    def test_roots_under_skipped_system_folders_are_kept(self):
+        scan = load("scan")
+        outer = str(self.tmp / "disk")
+        hidden = os.path.join(outer, "mnt", "data")
+        sysdirs = {scan.nc(os.path.join(outer, "mnt"))}
+        self.assertEqual(sorted(scan.pick_roots([outer, hidden], False, False, [], outer, sysdirs)),
+                         [outer, hidden])
+        # both roots inside a system folder (a temp dir under /tmp): still merged
+        inner = os.path.join(hidden, "sub")
+        self.assertEqual(scan.pick_roots([hidden, inner], False, False, [], outer, sysdirs), [hidden])
+
+    def test_drive_of_uses_the_longest_mount(self):
+        scan = load("scan")
+        outer, inner = str(self.tmp / "m"), str(self.tmp / "m" / "vol")
+        drives = [{"drive": outer}, {"drive": inner}]
+        self.assertEqual(scan.drive_of(os.path.join(inner, "x", "y"), drives), inner)
+        self.assertEqual(scan.drive_of(os.path.join(outer, "volume2", "y"), drives), outer)
+
+    @unittest.skipUnless(os.name == "nt", "drive letters are Windows only")
+    def test_top_level_file_on_a_data_drive_is_allowed(self):
+        clean = load("clean")
+        with mock.patch.dict(os.environ, {"SystemDrive": "C:"}), \
+                mock.patch.object(clean.os.path, "isfile", return_value=True), \
+                mock.patch.object(clean.os.path, "islink", return_value=False):
+            self.assertIsNone(clean.protected_reason("Q:\\old.iso"))
+            self.assertIn("drive root", clean.protected_reason("C:\\old.iso"))
+            self.assertIn("drive root", clean.protected_reason("Q:\\"))
+        with mock.patch.dict(os.environ, {"SystemDrive": "C:"}), \
+                mock.patch.object(clean.os.path, "isfile", return_value=False), \
+                mock.patch.object(clean.os.path, "islink", return_value=False):
+            self.assertIn("drive root", clean.protected_reason("Q:\\folder"))
+
+    def test_volume_of_finds_the_mount(self):
+        clean = load("clean")
+        target = self.work / "deep" / "file.bin"
+        write(target)
+        vol = clean.volume_of(str(target))
+        self.assertTrue(os.path.isdir(vol))
+        self.assertTrue(os.path.normcase(str(target)).startswith(os.path.normcase(vol)))
+        self.assertEqual(os.stat(vol).st_dev, os.stat(str(target)).st_dev)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class WorktreeTests(Sandbox):
+    def git(self, *args, cwd=None):
+        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "-c", "commit.gpgsign=false"] + [str(a) for a in args],
+                           cwd=str(cwd or self.repo), env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.work / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        write(self.repo / "readme.txt")
+        write(self.repo / ".gitignore", 0)
+        (self.repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "init")
+        self.wt = self.work / "trees" / "feature"
+        self.git("worktree", "add", "-q", "-b", "feature", self.wt)
+        write(self.wt / "build" / "out.bin", 5000)       # ignored build output
+
+    def scan_wt(self, *extra):
+        return self.scan("--worktree-days", "0", *extra)
+
+    def test_clean_worktree_is_reported_once_as_likely(self):
+        report = self.scan_wt()
+        f = self.finding(report, self.wt)
+        self.assertIsNotNone(f)
+        self.assertEqual((f["rule"], f["tier"], f["branch"], f["uncommitted"]), ("git_worktree", "likely", "feature", 0))
+        self.assertTrue(f["git_worktree"])
+        self.assertEqual(os.path.normcase(f["repo"]), os.path.normcase(str(self.repo)))
+        self.assertIsNone(self.finding(report, self.repo))               # the main checkout is never a finding
+        self.assertEqual([x for x in report["findings"] if x["path"].startswith(str(self.wt) + os.sep)], [])
+
+    def test_recent_or_disabled_worktrees_are_not_reported(self):
+        self.assertIsNone(self.finding(self.scan(), self.wt))            # default 30 days
+        self.assertIsNone(self.finding(self.scan_wt("--no-worktrees"), self.wt))
+
+    def test_dirty_worktree_is_review_and_git_refuses_to_remove_it(self):
+        write(self.wt / "unsaved.txt")
+        f = self.finding(self.scan_wt(), self.wt)
+        self.assertEqual((f["tier"], f["uncommitted"]), ("review", 1))
+        r = self.apply("--ids", f["id"], "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--allow-review-delete", r.stdout)
+        r = self.apply("--ids", f["id"], "--allow-review-delete", "--yes")
+        self.assertIn("git refused", r.stdout)
+        self.assertTrue((self.wt / "unsaved.txt").exists())
+
+    def test_clean_worktree_is_removed_through_git(self):
+        f = self.finding(self.scan_wt(), self.wt)
+        r = self.apply("--ids", f["id"])
+        self.assertIn("git-worktree-remove", r.stdout)
+        self.assertTrue(self.wt.exists())                                # dry run
+        r = self.apply("--ids", f["id"], "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.wt.exists())
+        self.assertNotIn("feature]", self.git("worktree", "list"))
+        self.assertIn("feature", self.git("branch", "--list", "feature"))  # the branch survives
+        self.assertTrue((self.repo / "readme.txt").exists())
+
+    def test_detached_commits_on_no_branch_are_review(self):
+        self.git("switch", "-q", "--detach", cwd=self.wt)
+        self.assertEqual(self.finding(self.scan_wt(), self.wt)["tier"], "likely")   # still on "feature"
+        write(self.wt / "new.txt")
+        self.git("add", "-A", cwd=self.wt)
+        self.git("commit", "-q", "-m", "loose", cwd=self.wt)
+        f = self.finding(self.scan_wt(), self.wt)
+        self.assertEqual((f["tier"], f["uncommitted"], f["branch"]), ("review", 0, "(detached)"))
+        self.assertEqual(self.apply("--ids", f["id"], "--yes").returncode, 1)
+        self.assertTrue(self.wt.exists())
+
+    def test_quarantine_mode_refuses_worktrees(self):
+        f = self.finding(self.scan_wt(), self.wt)
+        r = self.apply("--ids", f["id"], "--mode", "quarantine", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("REFUSED", r.stdout)
+        self.assertTrue(self.wt.exists())
+
+    def test_forged_worktree_flag_cannot_delete_a_normal_folder(self):
+        target = self.work / "plain"
+        write(target / "data.txt")
+        self.forge_report(path=str(target), git_worktree=True)
+        r = self.apply("--ids", "F001", "--mode", "delete", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no longer a linked git worktree", r.stdout)
+        self.assertTrue((target / "data.txt").exists())
+        self.forge_report(path=str(self.repo), git_worktree=True)        # the main checkout
+        self.assertEqual(self.apply("--ids", "F001", "--mode", "delete", "--yes").returncode, 1)
+        self.assertTrue((self.repo / "readme.txt").exists())
+
+    def test_orphaned_worktree_is_review_and_quarantined(self):
+        shutil.rmtree(str(self.repo / ".git" / "worktrees"))
+        f = self.finding(self.scan_wt(), self.wt)
+        self.assertEqual(f["tier"], "review")
+        self.assertTrue(f["orphaned"])
+        self.assertNotIn("git_worktree", f)
+        r = self.apply("--ids", f["id"], "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("quarantine", r.stdout)
+        self.assertFalse(self.wt.exists())
+
+    def test_submodule_style_git_file_is_not_a_worktree(self):
+        sub = self.work / "super" / "lib"
+        write(sub / "code.c", 4096)
+        (sub / ".git").write_text("gitdir: ../.git/modules/lib\n", encoding="utf-8")
+        self.assertIsNone(self.finding(self.scan_wt(), sub))
 
 
 class CleanTests(Sandbox):

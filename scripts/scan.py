@@ -6,6 +6,8 @@ modifies anything outside ~/.bytebroom/reports.
 Usage:
   python scan.py                       # scan the home folder + known cache locations
   python scan.py --roots D:\\ E:\\Projects # scan specific drives/folders as well as caches
+  python scan.py --list-drives         # show every mounted drive and its free space, then exit
+  python scan.py --all-drives          # scan every fixed drive (add --include-removable for USB/external)
   python scan.py --min-mb 200 --stale-days 180 --large-file-mb 2048
 
 Standard library only. Python 3.8+.
@@ -16,6 +18,7 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -161,6 +164,57 @@ def idle_days(project_dir, artifact_names, now):
     return max(0, int((now - newest) / 86400))
 
 
+def read_worktree_link(path):
+    """If `path` is a linked git worktree return (admin_dir, common_git_dir),
+    else None. A linked worktree has a small `.git` FILE pointing into
+    <repo>/.git/worktrees/<name>; submodules point elsewhere and are ignored."""
+    git_file = os.path.join(path, ".git")
+    try:
+        if os.path.islink(git_file) or not os.path.isfile(git_file) or os.path.getsize(git_file) > 4096:
+            return None
+        with open(git_file, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    admin = text[len("gitdir:"):].strip()
+    if not os.path.isabs(admin):
+        admin = os.path.join(path, admin)
+    admin = os.path.normpath(admin)
+    holder = os.path.dirname(admin)
+    if os.path.basename(holder).lower() != "worktrees":
+        return None
+    return admin, os.path.dirname(holder)
+
+
+def worktree_details(path, admin):
+    """Branch and number of uncommitted/untracked entries (None if git cannot say)."""
+    branch = ""
+    try:
+        with open(os.path.join(admin, "HEAD"), "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read().strip()
+        branch = head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else "(detached)"
+    except OSError:
+        pass
+    uncommitted, on_branch = None, branch != "(detached)"
+    git = shutil.which("git")
+    if git:
+        try:
+            r = subprocess.run([git, "-C", path, "--no-optional-locks", "status", "--porcelain"],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                uncommitted = len([l for l in r.stdout.splitlines() if l.strip()])
+            if branch == "(detached)":
+                # commits made on a detached HEAD belong to no branch and would be lost
+                r = subprocess.run([git, "-C", path, "branch", "--all", "--contains", "HEAD",
+                                    "--format=%(refname)"], capture_output=True, text=True, timeout=30)
+                on_branch = r.returncode == 0 and any(l.startswith("refs/") for l in r.stdout.splitlines())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return branch, uncommitted, on_branch
+
+
 def system_dirs():
     out = set()
     k = os_key()
@@ -214,7 +268,7 @@ class Scanner:
             "reason": rule["reason"],
             "regenerate": rule.get("regenerate", ""),
         }
-        for key in ("preferred_command", "manual_only", "contents_only"):
+        for key in ("preferred_command", "manual_only", "contents_only"):  # extra may add more
             if rule.get(key):
                 f[key] = rule[key]
         if extra:
@@ -263,6 +317,52 @@ class Scanner:
                 self.add(e.path, rule, "global_cache" if not rule.get("stale_children") else "stale_download",
                          size, files, extra)
 
+    # --- git worktrees ----------------------------------------------------
+    def worktree(self, d):
+        """Report `d` as one finding if it is a linked git worktree that has been
+        idle long enough. Returns True when reported (the walker then skips it)."""
+        link = read_worktree_link(d)
+        if not link:
+            return False
+        admin, common = link
+        idle = idle_days(d, self.artifact_names, self.now)
+        if idle is None or idle < self.args.worktree_days:
+            return False
+        size, files, err = du(d)
+        self.errors += err
+        if size < self.min_bytes:
+            return False
+        extra = {"idle_days": idle}
+        if not os.path.isdir(admin):
+            rule = {"id": "git_worktree", "label": "Orphaned git worktree", "tier": "review",
+                    "reason": "A git worktree whose repository no longer exists or no longer knows it. "
+                              "Git cannot say whether it holds unsaved work.",
+                    "regenerate": "Not possible from git. Look inside before removing."}
+            extra["orphaned"] = True
+        else:
+            branch, uncommitted, on_branch = worktree_details(d, admin)
+            repo = os.path.dirname(common) if os.path.basename(common).lower() == ".git" else common
+            extra.update({"git_worktree": True, "repo": repo, "branch": branch, "uncommitted": uncommitted,
+                          "preferred_command": 'git -C "%s" worktree remove "%s"' % (common, d)})
+            if uncommitted == 0 and not on_branch:
+                rule = {"id": "git_worktree", "label": "Git worktree (commits on no branch)", "tier": "review",
+                        "reason": "An extra checkout on a detached HEAD whose commits are not on any branch. "
+                                  "Removing it would leave those commits unreachable.",
+                        "regenerate": "Create a branch there first: git -C \"%s\" switch -c <name>" % d}
+            elif uncommitted == 0:
+                rule = {"id": "git_worktree", "label": "Git worktree (clean)", "tier": "likely",
+                        "reason": "An extra checkout of a repository with nothing uncommitted. Its branch and "
+                                  "commits stay in the repository; only ignored files such as build output go.",
+                        "regenerate": 'git worktree add "%s" %s' % (d, branch or "<branch>")}
+            else:
+                rule = {"id": "git_worktree", "tier": "review",
+                        "label": "Git worktree (uncommitted)" if uncommitted else "Git worktree (state unknown)",
+                        "reason": "An extra checkout of a repository that has uncommitted or untracked files, or "
+                                  "that git could not inspect. Removing it would lose that work.",
+                        "regenerate": "Commits stay in the repository; uncommitted files cannot be recovered."}
+        self.add(d, rule, "git_worktree", size, files, extra)
+        return True
+
     # --- project walk -----------------------------------------------------
     def walk(self, root):
         stack = [(os.path.normpath(root), 0)]
@@ -275,6 +375,8 @@ class Scanner:
                 self.errors += 1
                 continue
             names = {e.name.lower() for e in entries}
+            if depth and ".git" in names and not self.args.no_worktrees and self.worktree(d):
+                continue
             for e in entries:
                 low = e.name.lower()
                 try:
@@ -320,32 +422,194 @@ class Scanner:
                     stack.append((e.path, depth + 1))
 
 
-def disk_info(paths):
-    seen, out = set(), []
-    for p in paths:
+REAL_FS = {"ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "zfs", "ntfs", "ntfs3", "fuseblk",
+           "vfat", "exfat", "apfs", "hfsplus", "reiserfs", "jfs", "bcachefs"}
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "fuse.sshfs", "9p", "ceph", "glusterfs", "afs"}
+AUTO_KINDS = ("fixed",)
+EXTRA_KINDS = ("removable", "external")
+
+
+def _windows_drives():
+    import ctypes
+    k = ctypes.windll.kernel32
+    k.SetErrorMode(1)  # no "insert a disk" dialog for empty card readers
+    kinds = {2: "removable", 3: "fixed", 4: "network", 5: "optical", 6: "fixed"}
+    out = []
+    mask = k.GetLogicalDrives()
+    for i in range(26):
+        if not (mask >> i) & 1:
+            continue
+        root = "%s:\\" % chr(65 + i)
+        kind = kinds.get(k.GetDriveTypeW(ctypes.c_wchar_p(root)), "unknown")
+        label = ""
+        if kind in ("fixed", "removable"):
+            buf = ctypes.create_unicode_buffer(261)
+            if k.GetVolumeInformationW(ctypes.c_wchar_p(root), buf, 261, None, None, None, None, 0):
+                label = buf.value
+        out.append({"drive": root, "label": label, "kind": kind})
+    return out
+
+
+def _darwin_drives():
+    out = [{"drive": "/", "label": "", "kind": "fixed"}]
+    try:
+        for e in os.scandir("/Volumes"):
+            # the boot volume shows up here as a symlink to "/"
+            if e.is_symlink() or not os.path.ismount(e.path):
+                continue
+            out.append({"drive": e.path, "label": e.name, "kind": "external"})
+    except OSError:
+        pass
+    return out
+
+
+def _linux_drives():
+    out, seen = [], set()
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return [{"drive": "/", "label": "", "kind": "fixed"}]
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount = parts[1].replace("\\040", " ")
+        fstype = parts[2]
+        if fstype in NETWORK_FS:
+            kind = "network"
+        elif fstype in REAL_FS:
+            kind = "removable" if mount.startswith(("/media/", "/run/media/")) else "fixed"
+        else:
+            continue
+        if mount.startswith(("/boot", "/snap", "/var/lib/docker", "/var/snap")):
+            continue
+        try:
+            dev = os.stat(mount).st_dev
+        except OSError:
+            continue
+        if dev in seen:  # bind mounts, btrfs subvolumes
+            continue
+        seen.add(dev)
+        out.append({"drive": mount, "label": os.path.basename(mount), "kind": kind})
+    if not any(d["drive"] == "/" for d in out):
+        out.insert(0, {"drive": "/", "label": "", "kind": "fixed"})
+    return out
+
+
+def list_drives():
+    """Every mounted volume that answers a size query. Read-only.
+
+    kind is one of fixed, removable, external (macOS /Volumes), network,
+    optical, unknown. Only "fixed" drives are scanned by --all-drives.
+    """
+    k = os_key()
+    try:
+        found = _windows_drives() if k == "windows" else _darwin_drives() if k == "darwin" else _linux_drives()
+    except Exception:  # detection must never break a scan
+        found = []
+    out = []
+    for d in found:
+        try:
+            u = shutil.disk_usage(d["drive"])
+        except OSError:
+            continue  # no media, offline share
+        if not u.total:
+            continue
+        d.update(_usage_fields(u))
+        out.append(d)
+    return out
+
+
+def _usage_fields(u):
+    return {"total": human(u.total), "total_bytes": u.total, "free": human(u.free), "free_bytes": u.free,
+            "used_pct": round(100.0 * (u.total - u.free) / u.total, 1) if u.total else 0}
+
+
+def _inside(path, parent):
+    a, b = nc(path), nc(parent)
+    return a == b or a.startswith(b.rstrip(os.sep) + os.sep)
+
+
+def drive_of(path, drives):
+    """The mounted drive a path lives on (longest matching mount point)."""
+    best = ""
+    for d in drives:
+        m = d["drive"]
+        if _inside(path, m) and len(m) > len(best):
+            best = m
+    return best or (Path(path).anchor or "/")
+
+
+def pick_roots(explicit, all_drives, include_removable, drives, home, sysdirs):
+    """Decide which folders to walk. Roots nested inside another root are
+    dropped so nothing is reported twice, unless the walker would not reach
+    them from the outer root (they sit under a skipped system folder)."""
+    roots = [os.path.abspath(os.path.expanduser(r)) for r in (explicit or [])]
+    if all_drives:
+        kinds = AUTO_KINDS + (EXTRA_KINDS if include_removable else ())
+        roots += [d["drive"] for d in drives if d["kind"] in kinds]
+        roots.append(home)
+    if not roots:
+        roots = [home]
+    kept = []
+    for r in sorted(set(os.path.normpath(r) for r in roots), key=len):
+        def reached_from(k):
+            # the walker starting at k skips system folders below k
+            return _inside(r, k) and not any(nc(s) != nc(k) and _inside(s, k) and _inside(r, s) for s in sysdirs)
+        if any(reached_from(k) for k in kept):
+            continue
+        kept.append(r)
+    return kept
+
+
+def disk_info(drives, roots):
+    """All detected drives plus the drive of every root, each marked scanned or not."""
+    out = [dict(d) for d in drives]
+    known = {nc(d["drive"]) for d in out}
+    for p in roots:
+        anchor = drive_of(p, drives)
+        if nc(anchor) in known:
+            continue
         try:
             u = shutil.disk_usage(p)
         except OSError:
             continue
-        anchor = Path(p).resolve().anchor or "/"
-        key = (anchor, u.total)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append({"drive": anchor, "total": human(u.total), "free": human(u.free),
-                    "free_bytes": u.free, "used_pct": round(100.0 * (u.total - u.free) / u.total, 1) if u.total else 0})
+        known.add(nc(anchor))
+        entry = {"drive": anchor, "label": "", "kind": "unknown"}
+        entry.update(_usage_fields(u))
+        out.append(entry)
+    for d in out:
+        d["scanned"] = any(nc(drive_of(r, out)) == nc(d["drive"]) for r in roots)
     return out
+
+
+def print_disks(disks, w, show_scanned=True):
+    for d in disks:
+        label = (" [%s]" % d["label"]) if d.get("label") else ""
+        note = "" if (not show_scanned or d.get("scanned")) else "  - not scanned"
+        w("  Disk %s%s  %s  %s free of %s  (%s%% used)%s\n"
+          % (d["drive"], label, d["kind"], d["free"], d["total"], d["used_pct"], note))
 
 
 def main():
     ap = argparse.ArgumentParser(description="ByteBroom scanner (read-only).")
     ap.add_argument("--roots", nargs="*", default=None,
                     help="Folders/drives to walk for project artifacts and large files. Default: home folder.")
+    ap.add_argument("--all-drives", action="store_true",
+                    help="Walk every fixed drive (plus --roots). Network and optical drives are never added automatically.")
+    ap.add_argument("--include-removable", action="store_true",
+                    help="With --all-drives, also walk removable and external drives (USB sticks, SD cards, /Volumes).")
+    ap.add_argument("--list-drives", action="store_true",
+                    help="Print every mounted drive with its free space and exit. Scans nothing.")
     ap.add_argument("--no-globals", action="store_true", help="Skip known global cache locations.")
     ap.add_argument("--no-walk", action="store_true", help="Only check known cache locations (fast).")
     ap.add_argument("--min-mb", type=float, default=50, help="Ignore findings smaller than this (default 50).")
     ap.add_argument("--large-file-mb", type=float, default=1024, help="Report single files at least this big (default 1024).")
     ap.add_argument("--stale-days", type=int, default=90, help="Downloads untouched this long are reported (default 90).")
+    ap.add_argument("--worktree-days", type=int, default=30,
+                    help="Report git worktrees untouched this long as one finding (default 30).")
+    ap.add_argument("--no-worktrees", action="store_true", help="Do not report git worktrees.")
     ap.add_argument("--max-depth", type=int, default=12)
     ap.add_argument("--out", default=None, help="Report path. Default: ~/.bytebroom/reports/scan-<time>.json")
     ap.add_argument("--rules", default=str(HERE / "rules.json"))
@@ -355,13 +619,21 @@ def main():
     with open(args.rules, "r", encoding="utf-8") as fh:
         rules = json.load(fh)
 
-    roots = [os.path.abspath(os.path.expanduser(r)) for r in (args.roots or [str(Path.home())])]
-    missing = [r for r in roots if not os.path.isdir(r)]
+    drives = list_drives()
+    if args.list_drives:
+        sys.stdout.write("ByteBroom drives\n")
+        print_disks(drives, sys.stdout.write, show_scanned=False)
+        if not drives:
+            sys.stdout.write("  No drives detected.\n")
+        return
+
+    missing = [r for r in (args.roots or []) if not os.path.isdir(os.path.abspath(os.path.expanduser(r)))]
     if missing:
         sys.exit("Not a folder: " + ", ".join(missing))
 
     started = time.time()
     sc = Scanner(rules, args)
+    roots = pick_roots(args.roots, args.all_drives, args.include_removable, drives, str(Path.home()), sc.sysdirs)
     if not args.no_globals:
         sc.scan_globals()
     if not args.no_walk:
@@ -372,21 +644,27 @@ def main():
     for i, f in enumerate(sc.findings, 1):
         f["id"] = "F%03d" % i
 
-    totals = {}
+    disks = disk_info(drives, ([] if args.no_walk else roots) + ([] if args.no_globals else [str(Path.home())]))
+    totals, by_drive = {}, {}
     for f in sc.findings:
-        t = totals.setdefault(f["tier"], {"count": 0, "bytes": 0})
-        t["count"] += 1
-        t["bytes"] += f["size_bytes"]
-    for t in totals.values():
-        t["size"] = human(t["bytes"])
+        f["drive"] = drive_of(f["path"], disks)
+        for bucket in (totals, by_drive.setdefault(f["drive"], {})):
+            t = bucket.setdefault(f["tier"], {"count": 0, "bytes": 0})
+            t["count"] += 1
+            t["bytes"] += f["size_bytes"]
+    for bucket in [totals] + list(by_drive.values()):
+        for t in bucket.values():
+            t["size"] = human(t["bytes"])
 
     report = {
         "tool": "bytebroom", "version": VERSION,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "platform": platform.platform(), "roots": roots,
-        "options": {"min_mb": args.min_mb, "large_file_mb": args.large_file_mb, "stale_days": args.stale_days},
-        "disks": disk_info(roots + [str(Path.home())]),
+        "options": {"min_mb": args.min_mb, "large_file_mb": args.large_file_mb, "stale_days": args.stale_days,
+                    "worktree_days": args.worktree_days},
+        "disks": disks,
         "totals": totals,
+        "by_drive": by_drive,
         "unreadable_entries": sc.errors,
         "dirs_walked": sc.dirs_walked,
         "seconds": round(time.time() - started, 1),
@@ -400,9 +678,16 @@ def main():
     # ---- console summary ----
     w = sys.stdout.write
     w("ByteBroom scan  (%s, %d folders walked, %.1fs)\n" % (report["generated_at"], sc.dirs_walked, report["seconds"]))
-    for d in report["disks"]:
-        w("  Disk %s  %s free of %s  (%s%% used)\n" % (d["drive"], d["free"], d["total"], d["used_pct"]))
+    print_disks(disks, w)
+    skipped = [d["drive"] for d in disks if not d["scanned"] and d["kind"] == "fixed"]
+    if skipped:
+        w("  Not scanned: %s. Use --all-drives to include every fixed drive.\n" % ", ".join(skipped))
     w("\n")
+    if len(by_drive) > 1:
+        for drive in sorted(by_drive):
+            w("  %-10s %s\n" % (drive, ", ".join("%s %s" % (tier, by_drive[drive][tier]["size"])
+                                               for tier in ("safe", "likely", "review") if tier in by_drive[drive])))
+        w("\n")
     for tier in ("safe", "likely", "review"):
         t = totals.get(tier)
         if t:

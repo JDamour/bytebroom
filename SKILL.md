@@ -13,7 +13,19 @@ Why the process is strict: a cleaner that deletes one wrong folder is never trus
 
 ### 1. Agree the scope
 
-Ask which drives or folders to check, unless the user already said. The default is the home folder plus known cache locations. Developers often keep projects on a second drive (`D:\`, `/Volumes/...`), so ask about that. A whole-drive scan can take several minutes; say so.
+Start by looking at every drive, not just the one the user named. This takes under a second and scans nothing:
+
+```
+python scripts/scan.py --list-drives
+```
+
+Show the user each drive with its free space and point out any that are nearly full; the fullest drive is often not the one they mentioned. Then agree the scope, unless the user already said:
+
+- "My disk is full", "check my storage", "check everything": use `--all-drives`. It walks every fixed drive plus the known cache locations.
+- A named drive or folder: use `--roots`.
+- A quick look: the default is the home folder plus known cache locations.
+
+Removable and external drives (USB sticks, SD cards, macOS `/Volumes`) are only included with `--include-removable`; ask before adding them. Network and optical drives are never added automatically; scan a network share only if the user asks for it by path with `--roots`. A whole-drive scan can take several minutes; say so.
 
 ### 2. Scan (read-only)
 
@@ -21,13 +33,16 @@ Run from this skill's folder. Use `python` on Windows and `python3` on macOS/Lin
 
 ```
 python scripts/scan.py                          # home folder + known caches
+python scripts/scan.py --all-drives             # every fixed drive + known caches
 python scripts/scan.py --roots "D:\" "C:\Users\me\Projects"
 python scripts/scan.py --no-walk                # known caches only, takes seconds
 ```
 
-Useful options: `--min-mb 50` (ignore smaller findings), `--large-file-mb 1024`, `--stale-days 90` (age for Downloads items), `--top 40`.
+Useful options: `--min-mb 50` (ignore smaller findings), `--large-file-mb 1024`, `--stale-days 90` (age for Downloads items), `--worktree-days 30` (age for git worktrees), `--no-worktrees`, `--top 40`.
 
-The script prints a summary and ends with `REPORT: <path>`. Keep that path; cleaning needs it. Read the JSON report when you need fields the table does not show (`reason`, `regenerate`, `project_idle_days`, `preferred_command`).
+The summary lists every detected drive and marks the ones that were `not scanned`. If a drive that is nearly full was not scanned, tell the user and offer to scan it.
+
+The script prints a summary and ends with `REPORT: <path>`. Keep that path; cleaning needs it. Read the JSON report when you need fields the table does not show (`reason`, `regenerate`, `project_idle_days`, `preferred_command`, and `by_drive` for reclaimable totals per drive).
 
 If Python is missing, see `references/no-python.md`.
 
@@ -35,8 +50,8 @@ If Python is missing, see `references/no-python.md`.
 
 Show, in this order:
 
-1. Free space per drive.
-2. Total reclaimable per tier.
+1. Free space per drive, for every drive in `disks`, including ones that were not scanned.
+2. Total reclaimable per tier, split per drive (`by_drive`) when more than one drive was scanned. Freeing space on one drive does not help another, so lead with the drive that is fullest.
 3. A table of the biggest findings: **ID, size, what it is, tier, path**, and one short "how to get it back" note taken from `regenerate`.
 
 Group by tier, largest first. Do not dump every row: show the top 15-20 and say how many more there are. For project artifacts, mention `project_idle_days` when it is large ("project untouched for 240 days") because that is what tells the user a folder is really unused.
@@ -52,6 +67,20 @@ The three tiers:
 Be honest about cost, not just size. Deleting a Unity `Library` folder is safe but the next open of that project may take a long time to re-import; deleting `node_modules` needs a network connection to restore. Say this for the items it applies to.
 
 Findings marked `manual_only` (Docker data, Ollama models, conda and Go caches, Unity Editor installs) must not be removed by file deletion because the owning tool tracks them. Give the user the `preferred_command` instead and offer to run it after they agree.
+
+### Git worktrees
+
+A linked git worktree (an extra checkout made by `git worktree add`, often left behind by coding agents under `.claude/worktrees`) that has been idle for `--worktree-days` is reported as one finding for the whole folder, with `repo`, `branch`, `idle_days` and `uncommitted`. Worktrees touched more recently are walked like any project, so their build folders are still found.
+
+| Label | Tier | What to tell the user |
+| --- | --- | --- |
+| Git worktree (clean) | `likely` | Nothing uncommitted. The branch and its commits stay in the repository; only ignored files such as build output are lost. |
+| Git worktree (uncommitted) | `review` | It holds `uncommitted` changed or untracked files that would be lost. Ask the user to commit, stash or discard them first. |
+| Git worktree (commits on no branch) | `review` | A detached HEAD with commits that no branch holds. Ask the user to create a branch there first, or the commits become unreachable. |
+| Git worktree (state unknown) | `review` | Git could not inspect it. Treat it like the uncommitted case. |
+| Orphaned git worktree | `review` | Its repository is gone, so git cannot check it. It is quarantined like any other folder. |
+
+Always show the repository and branch, not just the path, so the user can recognise the work. `clean.py` removes worktrees with `git worktree remove` and never forces it, so git itself refuses one that has uncommitted or untracked files, or is locked. This removal is permanent in every mode, `--mode quarantine` refuses it, and `review` worktrees also need `--allow-review-delete`. Do not run `git worktree remove --force` yourself; if the user wants to discard uncommitted work, give them that command to run. Never offer the worktree you are working in.
 
 ### 4. Let the user choose
 
@@ -73,7 +102,7 @@ Modes: `--mode auto` (default: safe = delete, others = quarantine), `--mode quar
 
 Ask the user to close Unity, editors, dev servers and Gradle daemons for affected projects first; locked files are skipped and reported as `partial`.
 
-The script refuses anything not in the report, system folders, the home folder, drive roots and symlinks. If it refuses something, tell the user why; do not work around it with your own delete commands.
+The script refuses anything not in the report, system folders, the home folder, drive roots and symlinks. Folders sitting directly at the top of a drive are refused too; a single file at the top of a non-system Windows drive (`D:\old.iso`) is allowed. If it refuses something, tell the user why; do not work around it with your own delete commands.
 
 ### 6. Report back
 
