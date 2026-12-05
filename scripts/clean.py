@@ -13,7 +13,9 @@ Modes for `apply` (--mode):
   delete      permanent delete; review-tier items also need --allow-review-delete
 
 Guardrails: only paths present in the report can be touched; system folders, the
-home folder itself, drive roots and manual_only findings are refused. The one
+home folder itself, drive roots and manual_only findings are refused. Git
+worktrees are removed with `git worktree remove` (never forced), so git itself
+refuses any worktree that holds uncommitted or untracked files. The one
 thing allowed at the top of a drive is a single file on a non-system Windows
 drive (D:\\old.iso); folders there, and anything at the top of the system drive, are refused.
 Standard library only. Python 3.8+.
@@ -23,6 +25,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -73,6 +76,39 @@ def volume_of(path):
         return str(top)
     except OSError:
         return "/"
+
+
+def read_worktree_link(path):
+    """If `path` is a linked git worktree return (admin_dir, common_git_dir),
+    else None. A linked worktree has a small `.git` FILE pointing into
+    <repo>/.git/worktrees/<name>; submodules point elsewhere and are ignored."""
+    git_file = os.path.join(path, ".git")
+    try:
+        if os.path.islink(git_file) or not os.path.isfile(git_file) or os.path.getsize(git_file) > 4096:
+            return None
+        with open(git_file, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    admin = text[len("gitdir:"):].strip()
+    if not os.path.isabs(admin):
+        admin = os.path.join(path, admin)
+    admin = os.path.normpath(admin)
+    holder = os.path.dirname(admin)
+    if os.path.basename(holder).lower() != "worktrees":
+        return None
+    return admin, os.path.dirname(holder)
+
+
+def remove_worktree(path, common):
+    """Let git remove a linked worktree. Not forced: git refuses dirty or locked ones."""
+    r = subprocess.run([shutil.which("git") or "git", "-C", common, "worktree", "remove", os.path.abspath(path)],
+                       capture_output=True, text=True, timeout=600)
+    if r.returncode != 0:
+        lines = [l.strip() for l in (r.stderr or r.stdout).splitlines() if l.strip()]
+        raise RuntimeError("git refused: %s" % (lines[-1] if lines else "exit %d" % r.returncode))
 
 
 def protected_reason(path):
@@ -175,7 +211,22 @@ def cmd_apply(args):
             refused.append((fid, "protected: " + why))
             continue
         tier = f["tier"]
-        if f.get("contents_only"):
+        if f.get("git_worktree"):
+            link = read_worktree_link(f["path"])
+            if not link or not os.path.isdir(link[0]):
+                refused.append((fid, "no longer a linked git worktree"))
+                continue
+            if args.mode == "quarantine":
+                refused.append((fid, "git worktrees are removed by git, which cannot be undone; use auto or delete mode"))
+                continue
+            if not shutil.which("git"):
+                refused.append((fid, "git is not installed"))
+                continue
+            if tier == "review" and not args.allow_review_delete:
+                refused.append((fid, "review-tier worktree: removal is permanent, needs --allow-review-delete"))
+                continue
+            action = "git-worktree-remove"
+        elif f.get("contents_only"):
             action = "delete-contents"
         elif args.mode == "quarantine":
             action = "quarantine"
@@ -191,9 +242,9 @@ def cmd_apply(args):
     total = sum(f["size_bytes"] for f, _ in plan)
     print("ByteBroom plan (%s):" % ("EXECUTING" if args.yes else "DRY RUN - nothing changed"))
     for f, action in plan:
-        print("  %-5s %-15s %10s  %s" % (f["id"], action, f["size"], f["path"]))
+        print("  %-5s %-19s %10s  %s" % (f["id"], action, f["size"], f["path"]))
     for fid, why in refused:
-        print("  %-5s REFUSED         %s" % (fid, why))
+        print("  %-5s REFUSED             %s" % (fid, why))
     print("  Total selected: %s" % human(total))
     if not args.yes:
         print("\nRe-run with --yes to execute.")
@@ -212,7 +263,12 @@ def cmd_apply(args):
         path, failures, entry = f["path"], [], {"id": f["id"], "original": f["path"], "size_bytes": f["size_bytes"],
                                                  "action": action, "label": f["label"]}
         try:
-            if action == "delete":
+            if action == "git-worktree-remove":
+                link = read_worktree_link(path)
+                if not link:
+                    raise RuntimeError("no longer a linked git worktree")
+                remove_worktree(path, link[1])
+            elif action == "delete":
                 rm_tree(path, failures)
             elif action == "delete-contents":
                 for name in os.listdir(path):
@@ -233,7 +289,7 @@ def cmd_apply(args):
             note = "  (%d entries in use or locked were skipped)" % len(failures)
         elif entry["status"] == "error":
             note = "  " + entry["error"]
-        print("  %-5s %-15s %s%s" % (f["id"], action, entry["status"], note))
+        print("  %-5s %-19s %s%s" % (f["id"], action, entry["status"], note))
 
     freed = sum(max(0, free_bytes(d) - b) for d, b in before.items())
     MANIFESTS.mkdir(parents=True, exist_ok=True)

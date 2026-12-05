@@ -18,6 +18,7 @@ import json
 import os
 import platform
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -163,6 +164,57 @@ def idle_days(project_dir, artifact_names, now):
     return max(0, int((now - newest) / 86400))
 
 
+def read_worktree_link(path):
+    """If `path` is a linked git worktree return (admin_dir, common_git_dir),
+    else None. A linked worktree has a small `.git` FILE pointing into
+    <repo>/.git/worktrees/<name>; submodules point elsewhere and are ignored."""
+    git_file = os.path.join(path, ".git")
+    try:
+        if os.path.islink(git_file) or not os.path.isfile(git_file) or os.path.getsize(git_file) > 4096:
+            return None
+        with open(git_file, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    admin = text[len("gitdir:"):].strip()
+    if not os.path.isabs(admin):
+        admin = os.path.join(path, admin)
+    admin = os.path.normpath(admin)
+    holder = os.path.dirname(admin)
+    if os.path.basename(holder).lower() != "worktrees":
+        return None
+    return admin, os.path.dirname(holder)
+
+
+def worktree_details(path, admin):
+    """Branch and number of uncommitted/untracked entries (None if git cannot say)."""
+    branch = ""
+    try:
+        with open(os.path.join(admin, "HEAD"), "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read().strip()
+        branch = head[len("ref: refs/heads/"):] if head.startswith("ref: refs/heads/") else "(detached)"
+    except OSError:
+        pass
+    uncommitted, on_branch = None, branch != "(detached)"
+    git = shutil.which("git")
+    if git:
+        try:
+            r = subprocess.run([git, "-C", path, "--no-optional-locks", "status", "--porcelain"],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                uncommitted = len([l for l in r.stdout.splitlines() if l.strip()])
+            if branch == "(detached)":
+                # commits made on a detached HEAD belong to no branch and would be lost
+                r = subprocess.run([git, "-C", path, "branch", "--all", "--contains", "HEAD",
+                                    "--format=%(refname)"], capture_output=True, text=True, timeout=30)
+                on_branch = r.returncode == 0 and any(l.startswith("refs/") for l in r.stdout.splitlines())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return branch, uncommitted, on_branch
+
+
 def system_dirs():
     out = set()
     k = os_key()
@@ -216,7 +268,7 @@ class Scanner:
             "reason": rule["reason"],
             "regenerate": rule.get("regenerate", ""),
         }
-        for key in ("preferred_command", "manual_only", "contents_only"):
+        for key in ("preferred_command", "manual_only", "contents_only"):  # extra may add more
             if rule.get(key):
                 f[key] = rule[key]
         if extra:
@@ -265,6 +317,52 @@ class Scanner:
                 self.add(e.path, rule, "global_cache" if not rule.get("stale_children") else "stale_download",
                          size, files, extra)
 
+    # --- git worktrees ----------------------------------------------------
+    def worktree(self, d):
+        """Report `d` as one finding if it is a linked git worktree that has been
+        idle long enough. Returns True when reported (the walker then skips it)."""
+        link = read_worktree_link(d)
+        if not link:
+            return False
+        admin, common = link
+        idle = idle_days(d, self.artifact_names, self.now)
+        if idle is None or idle < self.args.worktree_days:
+            return False
+        size, files, err = du(d)
+        self.errors += err
+        if size < self.min_bytes:
+            return False
+        extra = {"idle_days": idle}
+        if not os.path.isdir(admin):
+            rule = {"id": "git_worktree", "label": "Orphaned git worktree", "tier": "review",
+                    "reason": "A git worktree whose repository no longer exists or no longer knows it. "
+                              "Git cannot say whether it holds unsaved work.",
+                    "regenerate": "Not possible from git. Look inside before removing."}
+            extra["orphaned"] = True
+        else:
+            branch, uncommitted, on_branch = worktree_details(d, admin)
+            repo = os.path.dirname(common) if os.path.basename(common).lower() == ".git" else common
+            extra.update({"git_worktree": True, "repo": repo, "branch": branch, "uncommitted": uncommitted,
+                          "preferred_command": 'git -C "%s" worktree remove "%s"' % (common, d)})
+            if uncommitted == 0 and not on_branch:
+                rule = {"id": "git_worktree", "label": "Git worktree (commits on no branch)", "tier": "review",
+                        "reason": "An extra checkout on a detached HEAD whose commits are not on any branch. "
+                                  "Removing it would leave those commits unreachable.",
+                        "regenerate": "Create a branch there first: git -C \"%s\" switch -c <name>" % d}
+            elif uncommitted == 0:
+                rule = {"id": "git_worktree", "label": "Git worktree (clean)", "tier": "likely",
+                        "reason": "An extra checkout of a repository with nothing uncommitted. Its branch and "
+                                  "commits stay in the repository; only ignored files such as build output go.",
+                        "regenerate": 'git worktree add "%s" %s' % (d, branch or "<branch>")}
+            else:
+                rule = {"id": "git_worktree", "tier": "review",
+                        "label": "Git worktree (uncommitted)" if uncommitted else "Git worktree (state unknown)",
+                        "reason": "An extra checkout of a repository that has uncommitted or untracked files, or "
+                                  "that git could not inspect. Removing it would lose that work.",
+                        "regenerate": "Commits stay in the repository; uncommitted files cannot be recovered."}
+        self.add(d, rule, "git_worktree", size, files, extra)
+        return True
+
     # --- project walk -----------------------------------------------------
     def walk(self, root):
         stack = [(os.path.normpath(root), 0)]
@@ -277,6 +375,8 @@ class Scanner:
                 self.errors += 1
                 continue
             names = {e.name.lower() for e in entries}
+            if depth and ".git" in names and not self.args.no_worktrees and self.worktree(d):
+                continue
             for e in entries:
                 low = e.name.lower()
                 try:
@@ -505,6 +605,9 @@ def main():
     ap.add_argument("--min-mb", type=float, default=50, help="Ignore findings smaller than this (default 50).")
     ap.add_argument("--large-file-mb", type=float, default=1024, help="Report single files at least this big (default 1024).")
     ap.add_argument("--stale-days", type=int, default=90, help="Downloads untouched this long are reported (default 90).")
+    ap.add_argument("--worktree-days", type=int, default=30,
+                    help="Report git worktrees untouched this long as one finding (default 30).")
+    ap.add_argument("--no-worktrees", action="store_true", help="Do not report git worktrees.")
     ap.add_argument("--max-depth", type=int, default=12)
     ap.add_argument("--out", default=None, help="Report path. Default: ~/.bytebroom/reports/scan-<time>.json")
     ap.add_argument("--rules", default=str(HERE / "rules.json"))
@@ -555,7 +658,8 @@ def main():
         "tool": "bytebroom", "version": VERSION,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "platform": platform.platform(), "roots": roots,
-        "options": {"min_mb": args.min_mb, "large_file_mb": args.large_file_mb, "stale_days": args.stale_days},
+        "options": {"min_mb": args.min_mb, "large_file_mb": args.large_file_mb, "stale_days": args.stale_days,
+                    "worktree_days": args.worktree_days},
         "disks": disks,
         "totals": totals,
         "by_drive": by_drive,

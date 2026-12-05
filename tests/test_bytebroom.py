@@ -8,6 +8,7 @@ quarantined or deleted.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -219,6 +220,117 @@ class DriveTests(Sandbox):
         self.assertTrue(os.path.isdir(vol))
         self.assertTrue(os.path.normcase(str(target)).startswith(os.path.normcase(vol)))
         self.assertEqual(os.stat(vol).st_dev, os.stat(str(target)).st_dev)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is not installed")
+class WorktreeTests(Sandbox):
+    def git(self, *args, cwd=None):
+        r = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                            "-c", "commit.gpgsign=false"] + [str(a) for a in args],
+                           cwd=str(cwd or self.repo), env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.work / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        write(self.repo / "readme.txt")
+        write(self.repo / ".gitignore", 0)
+        (self.repo / ".gitignore").write_text("build/\n", encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "init")
+        self.wt = self.work / "trees" / "feature"
+        self.git("worktree", "add", "-q", "-b", "feature", self.wt)
+        write(self.wt / "build" / "out.bin", 5000)       # ignored build output
+
+    def scan_wt(self, *extra):
+        return self.scan("--worktree-days", "0", *extra)
+
+    def test_clean_worktree_is_reported_once_as_likely(self):
+        report = self.scan_wt()
+        f = self.finding(report, self.wt)
+        self.assertIsNotNone(f)
+        self.assertEqual((f["rule"], f["tier"], f["branch"], f["uncommitted"]), ("git_worktree", "likely", "feature", 0))
+        self.assertTrue(f["git_worktree"])
+        self.assertEqual(os.path.normcase(f["repo"]), os.path.normcase(str(self.repo)))
+        self.assertIsNone(self.finding(report, self.repo))               # the main checkout is never a finding
+        self.assertEqual([x for x in report["findings"] if x["path"].startswith(str(self.wt) + os.sep)], [])
+
+    def test_recent_or_disabled_worktrees_are_not_reported(self):
+        self.assertIsNone(self.finding(self.scan(), self.wt))            # default 30 days
+        self.assertIsNone(self.finding(self.scan_wt("--no-worktrees"), self.wt))
+
+    def test_dirty_worktree_is_review_and_git_refuses_to_remove_it(self):
+        write(self.wt / "unsaved.txt")
+        f = self.finding(self.scan_wt(), self.wt)
+        self.assertEqual((f["tier"], f["uncommitted"]), ("review", 1))
+        r = self.apply("--ids", f["id"], "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("--allow-review-delete", r.stdout)
+        r = self.apply("--ids", f["id"], "--allow-review-delete", "--yes")
+        self.assertIn("git refused", r.stdout)
+        self.assertTrue((self.wt / "unsaved.txt").exists())
+
+    def test_clean_worktree_is_removed_through_git(self):
+        f = self.finding(self.scan_wt(), self.wt)
+        r = self.apply("--ids", f["id"])
+        self.assertIn("git-worktree-remove", r.stdout)
+        self.assertTrue(self.wt.exists())                                # dry run
+        r = self.apply("--ids", f["id"], "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.wt.exists())
+        self.assertNotIn("feature]", self.git("worktree", "list"))
+        self.assertIn("feature", self.git("branch", "--list", "feature"))  # the branch survives
+        self.assertTrue((self.repo / "readme.txt").exists())
+
+    def test_detached_commits_on_no_branch_are_review(self):
+        self.git("switch", "-q", "--detach", cwd=self.wt)
+        self.assertEqual(self.finding(self.scan_wt(), self.wt)["tier"], "likely")   # still on "feature"
+        write(self.wt / "new.txt")
+        self.git("add", "-A", cwd=self.wt)
+        self.git("commit", "-q", "-m", "loose", cwd=self.wt)
+        f = self.finding(self.scan_wt(), self.wt)
+        self.assertEqual((f["tier"], f["uncommitted"], f["branch"]), ("review", 0, "(detached)"))
+        self.assertEqual(self.apply("--ids", f["id"], "--yes").returncode, 1)
+        self.assertTrue(self.wt.exists())
+
+    def test_quarantine_mode_refuses_worktrees(self):
+        f = self.finding(self.scan_wt(), self.wt)
+        r = self.apply("--ids", f["id"], "--mode", "quarantine", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("REFUSED", r.stdout)
+        self.assertTrue(self.wt.exists())
+
+    def test_forged_worktree_flag_cannot_delete_a_normal_folder(self):
+        target = self.work / "plain"
+        write(target / "data.txt")
+        self.forge_report(path=str(target), git_worktree=True)
+        r = self.apply("--ids", "F001", "--mode", "delete", "--yes")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no longer a linked git worktree", r.stdout)
+        self.assertTrue((target / "data.txt").exists())
+        self.forge_report(path=str(self.repo), git_worktree=True)        # the main checkout
+        self.assertEqual(self.apply("--ids", "F001", "--mode", "delete", "--yes").returncode, 1)
+        self.assertTrue((self.repo / "readme.txt").exists())
+
+    def test_orphaned_worktree_is_review_and_quarantined(self):
+        shutil.rmtree(str(self.repo / ".git" / "worktrees"))
+        f = self.finding(self.scan_wt(), self.wt)
+        self.assertEqual(f["tier"], "review")
+        self.assertTrue(f["orphaned"])
+        self.assertNotIn("git_worktree", f)
+        r = self.apply("--ids", f["id"], "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("quarantine", r.stdout)
+        self.assertFalse(self.wt.exists())
+
+    def test_submodule_style_git_file_is_not_a_worktree(self):
+        sub = self.work / "super" / "lib"
+        write(sub / "code.c", 4096)
+        (sub / ".git").write_text("gitdir: ../.git/modules/lib\n", encoding="utf-8")
+        self.assertIsNone(self.finding(self.scan_wt(), sub))
 
 
 class CleanTests(Sandbox):

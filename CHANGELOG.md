@@ -9,6 +9,8 @@ All notable changes to ByteBroom are listed here. The format follows [Keep a Cha
 - `scan.py --list-drives`: show every mounted drive with its label, kind and free space without scanning.
 - `scan.py --all-drives`: walk every fixed drive; `--include-removable` adds removable and external drives. Network and optical drives are never added automatically.
 - The report lists every detected drive in `disks` (with `kind`, `label` and `scanned`), tags each finding with its `drive`, and adds `by_drive` totals per tier. The console summary names fixed drives that were not scanned.
+- Git worktrees: a linked worktree idle for `--worktree-days` (default 30) is reported as one finding with its repository, branch and number of uncommitted files. Clean ones are `likely`, dirty, uninspectable and orphaned ones are `review`. `--no-worktrees` turns this off.
+- `clean.py` removes worktrees with `git worktree remove` (never forced), so git refuses dirty or locked worktrees and the branch is kept.
 - The skill now checks all drives first and scans all fixed drives when the user asks about storage in general.
 
 ### Changed

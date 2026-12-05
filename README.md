@@ -95,6 +95,7 @@ Quarantined items still use disk space until you `purge`. Reports, manifests and
 - Scanning never writes outside `~/.bytebroom/reports`.
 - Deleting is by ID only, and an ID must exist in the report you pass in.
 - Refused outright: drive roots and folders directly under them, the home folder and anything above it, system folders, anything inside `.git`, symlinks and junctions. A single file at the top of a non-system Windows drive (`D:\old.iso`) can be removed.
+- Stale git worktrees are removed with `git worktree remove`, never forced: git refuses any worktree with uncommitted or untracked files, and the branch stays in the repository.
 - `--all-drives` covers fixed drives only. Removable and external drives need `--include-removable`; network and optical drives are scanned only when you name them with `--roots`.
 - Things a tool tracks in its own database (Docker data, Ollama models, conda and Go caches, Unity Editor installs) are `manual_only`: ByteBroom tells you the tool's own cleanup command and will not delete the files itself.
 - Out of scope: the Windows registry, browser profiles, system files and uninstalling programs.

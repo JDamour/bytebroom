@@ -38,7 +38,7 @@ python scripts/scan.py --roots "D:\" "C:\Users\me\Projects"
 python scripts/scan.py --no-walk                # known caches only, takes seconds
 ```
 
-Useful options: `--min-mb 50` (ignore smaller findings), `--large-file-mb 1024`, `--stale-days 90` (age for Downloads items), `--top 40`.
+Useful options: `--min-mb 50` (ignore smaller findings), `--large-file-mb 1024`, `--stale-days 90` (age for Downloads items), `--worktree-days 30` (age for git worktrees), `--no-worktrees`, `--top 40`.
 
 The summary lists every detected drive and marks the ones that were `not scanned`. If a drive that is nearly full was not scanned, tell the user and offer to scan it.
 
@@ -67,6 +67,20 @@ The three tiers:
 Be honest about cost, not just size. Deleting a Unity `Library` folder is safe but the next open of that project may take a long time to re-import; deleting `node_modules` needs a network connection to restore. Say this for the items it applies to.
 
 Findings marked `manual_only` (Docker data, Ollama models, conda and Go caches, Unity Editor installs) must not be removed by file deletion because the owning tool tracks them. Give the user the `preferred_command` instead and offer to run it after they agree.
+
+### Git worktrees
+
+A linked git worktree (an extra checkout made by `git worktree add`, often left behind by coding agents under `.claude/worktrees`) that has been idle for `--worktree-days` is reported as one finding for the whole folder, with `repo`, `branch`, `idle_days` and `uncommitted`. Worktrees touched more recently are walked like any project, so their build folders are still found.
+
+| Label | Tier | What to tell the user |
+| --- | --- | --- |
+| Git worktree (clean) | `likely` | Nothing uncommitted. The branch and its commits stay in the repository; only ignored files such as build output are lost. |
+| Git worktree (uncommitted) | `review` | It holds `uncommitted` changed or untracked files that would be lost. Ask the user to commit, stash or discard them first. |
+| Git worktree (commits on no branch) | `review` | A detached HEAD with commits that no branch holds. Ask the user to create a branch there first, or the commits become unreachable. |
+| Git worktree (state unknown) | `review` | Git could not inspect it. Treat it like the uncommitted case. |
+| Orphaned git worktree | `review` | Its repository is gone, so git cannot check it. It is quarantined like any other folder. |
+
+Always show the repository and branch, not just the path, so the user can recognise the work. `clean.py` removes worktrees with `git worktree remove` and never forces it, so git itself refuses one that has uncommitted or untracked files, or is locked. This removal is permanent in every mode, `--mode quarantine` refuses it, and `review` worktrees also need `--allow-review-delete`. Do not run `git worktree remove --force` yourself; if the user wants to discard uncommitted work, give them that command to run. Never offer the worktree you are working in.
 
 ### 4. Let the user choose
 
